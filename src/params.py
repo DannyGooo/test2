@@ -151,6 +151,36 @@ class TrainingArguments(HFTrainingArguments):
     num_lora_modules: int = -1
     use_liger: bool = True
 
+    # Token-weighted Cross-Entropy Loss parameters
+    use_token_weighted_loss: bool = field(
+        default=False,
+        metadata={"help": "Enable token-weighted cross-entropy loss to address frequent token dominance"}
+    )
+    loss_type: str = field(
+        default="cross_entropy",
+        metadata={"help": "Loss type: 'cross_entropy' or 'token_weighted_ce'"}
+    )
+    token_weight_strategy: str = field(
+        default="inverse_frequency",
+        metadata={"help": "Token weighting strategy: 'inverse_frequency', 'logarithmic', or 'class_balanced'"}
+    )
+    token_weight_beta: float = field(
+        default=0.9999,
+        metadata={"help": "Beta parameter for class-balanced token weighting"}
+    )
+    token_weight_smoothing: float = field(
+        default=1.0,
+        metadata={"help": "Smoothing factor for token weights to prevent division by zero"}
+    )
+    token_weight_cache: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to cache computed token frequencies and weights"}
+    )
+    compute_token_frequencies: bool = field(
+        default=True,
+        metadata={"help": "Whether to compute token frequencies from training data"}
+    )
+
 @dataclass
 class DPOArguments(DPOConfigTRL):
     cache_dir: Optional[str] = field(default=None)

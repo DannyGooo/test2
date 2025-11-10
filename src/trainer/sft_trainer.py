@@ -16,6 +16,7 @@ from transformers.pytorch_utils import (
     ALL_LAYERNORM_LAYERS
 )
 from train.train_utils import get_peft_state_maybe_zero_3, get_peft_state_non_lora_maybe_zero_3
+from typing import Optional, Dict, Union, Any
 
 def maybe_zero_3(param, ignore_status=False, name=None):
     from deepspeed import zero
@@ -34,7 +35,70 @@ def maybe_zero_3(param, ignore_status=False, name=None):
 class QwenSFTTrainer(Trainer):
 
     def __init__(self, *args, **kwargs):
+        # Extract custom loss if provided
+        self.custom_loss_fn = kwargs.pop('custom_loss_fn', None)
+        self.token_frequencies = kwargs.pop('token_frequencies', None)
         super(QwenSFTTrainer, self).__init__(*args, **kwargs)
+
+    def compute_loss(
+        self,
+        model: nn.Module,
+        inputs: Dict[str, Any],
+        return_outputs: bool = False,
+        num_items_in_batch: Optional[int] = None
+    ) -> Union[torch.Tensor, tuple[torch.Tensor, Any]]:
+        """
+        Override compute_loss to use custom token-weighted loss if configured.
+
+        Args:
+            model: The model being trained
+            inputs: Dictionary of input tensors
+            return_outputs: Whether to return the model outputs along with the loss
+
+        Returns:
+            Loss tensor or tuple of (loss, outputs) if return_outputs=True
+        """
+        # If no custom loss function is provided, use the default implementation
+        if self.custom_loss_fn is None:
+            return super().compute_loss(model, inputs, return_outputs)
+
+        # Get model outputs
+        labels = inputs.pop("labels", None)
+        outputs = model(**inputs)
+
+        # Extract logits from outputs
+        if hasattr(outputs, 'logits'):
+            logits = outputs.logits
+        else:
+            raise ValueError("Model outputs must contain 'logits'")
+
+        # Compute loss using custom loss function
+        if labels is not None:
+            # Shift for causal LM - the model's forward already handles this internally,
+            # but we need to do it here for our custom loss
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+
+            # Apply custom loss function
+            loss = self.custom_loss_fn(
+                shift_logits,
+                shift_labels,
+                token_frequencies=self.token_frequencies
+            )
+        else:
+            # If no labels provided, use model's built-in loss
+            loss = outputs.loss if hasattr(outputs, 'loss') else None
+            if loss is None:
+                raise ValueError("Labels must be provided for training")
+
+        # Return loss and outputs if requested
+        if return_outputs:
+            # Replace the loss in outputs with our custom loss
+            if hasattr(outputs, 'loss'):
+                outputs.loss = loss
+            return (loss, outputs)
+
+        return loss
 
     def create_optimizer(self):
         """

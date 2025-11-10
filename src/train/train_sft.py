@@ -15,6 +15,12 @@ from src.trainer import QwenSFTTrainer
 from src.dataset import make_supervised_data_module
 from src.params import DataArguments, ModelArguments, TrainingArguments
 from train.train_utils import get_peft_state_maybe_zero_3, get_peft_state_non_lora_maybe_zero_3, safe_save_model_for_hf_trainer
+from src.loss import get_loss_function
+from src.constants import IGNORE_INDEX
+from collections import Counter
+from tqdm import tqdm
+import json
+import numpy as np
 import pathlib
 from liger_kernel.transformers import apply_liger_kernel_to_qwen2_vl, apply_liger_kernel_to_qwen2_5_vl
 from monkey_patch_forward import (
@@ -259,12 +265,97 @@ def train():
                                               processor=processor,
                                               data_args=data_args)
 
-    trainer = QwenSFTTrainer(
-        model=model,
-        processing_class=processor,
-        args=training_args,
+    # Compute token frequencies and create custom loss if needed
+    custom_loss_fn = None
+    token_frequencies = None
+
+    if training_args.use_token_weighted_loss or training_args.loss_type == "token_weighted_ce":
+        rank0_print("Computing token frequencies for token-weighted loss...")
+
+        # Check if we should load cached frequencies
+        if training_args.token_weight_cache and os.path.exists(training_args.token_weight_cache):
+            rank0_print(f"Loading cached token frequencies from {training_args.token_weight_cache}")
+            with open(training_args.token_weight_cache, 'r') as f:
+                cache_data = json.load(f)
+                token_frequencies = np.array(cache_data['frequencies'])
+                rank0_print(f"Loaded frequencies for {len(token_frequencies)} tokens")
+
+        # Compute frequencies from training data if needed
+        elif training_args.compute_token_frequencies and data_module.get('train_dataset'):
+            train_dataset = data_module['train_dataset']
+            vocab_size = processor.tokenizer.vocab_size
+            token_counter = Counter()
+
+            rank0_print(f"Analyzing {len(train_dataset)} training samples...")
+
+            # Sample a subset if dataset is very large
+            max_samples = min(len(train_dataset), 10000)  # Analyze up to 10k samples
+            sample_indices = np.random.choice(len(train_dataset), max_samples, replace=False)
+
+            for idx in tqdm(sample_indices, desc="Computing token frequencies", disable=local_rank != 0):
+                sample = train_dataset[idx]
+                if 'labels' in sample:
+                    labels = sample['labels']
+                    # Count only non-ignored tokens
+                    valid_tokens = labels[labels != IGNORE_INDEX]
+                    if isinstance(valid_tokens, torch.Tensor):
+                        valid_tokens = valid_tokens.cpu().numpy()
+                    token_counter.update(valid_tokens.tolist())
+
+            # Convert to frequency array
+            token_frequencies = np.ones(vocab_size, dtype=np.float32)  # Start with 1 for smoothing
+            for token_id, count in token_counter.items():
+                if 0 <= token_id < vocab_size:
+                    token_frequencies[token_id] += count
+
+            # Save cache if specified
+            if training_args.token_weight_cache and (local_rank == 0 or local_rank == -1):
+                cache_dir = os.path.dirname(training_args.token_weight_cache)
+                if cache_dir:
+                    os.makedirs(cache_dir, exist_ok=True)
+                with open(training_args.token_weight_cache, 'w') as f:
+                    json.dump({'frequencies': token_frequencies.tolist()}, f)
+                rank0_print(f"Saved token frequencies to {training_args.token_weight_cache}")
+
+            # Log some statistics
+            if local_rank == 0 or local_rank == -1:
+                top_k = 20
+                top_indices = np.argsort(token_frequencies)[-top_k:][::-1]
+                rank0_print(f"\nTop {top_k} most frequent tokens:")
+                for i, idx in enumerate(top_indices, 1):
+                    token = processor.tokenizer.decode([idx]) if idx < vocab_size else f"[TOKEN_{idx}]"
+                    freq = token_frequencies[idx]
+                    rank0_print(f"  {i}. Token '{token}' (id={idx}): {freq:.0f} occurrences")
+
+        # Create custom loss function
+        training_args.loss_type = "token_weighted_ce"  # Ensure loss type is set
+        custom_loss_fn = get_loss_function(
+            training_args,
+            token_frequencies=token_frequencies,
+            vocab_size=processor.tokenizer.vocab_size
+        )
+
+        # Move loss function to appropriate device and dtype
+        if hasattr(model, 'device'):
+            custom_loss_fn = custom_loss_fn.to(model.device)
+        if hasattr(model, 'dtype'):
+            custom_loss_fn = custom_loss_fn.to(model.dtype)
+
+        rank0_print("Token-weighted loss configured successfully")
+
+    # Create trainer with custom loss if configured
+    trainer_kwargs = {
+        "model": model,
+        "processing_class": processor,
+        "args": training_args,
         **data_module
-    )
+    }
+
+    if custom_loss_fn is not None:
+        trainer_kwargs["custom_loss_fn"] = custom_loss_fn
+        trainer_kwargs["token_frequencies"] = token_frequencies
+
+    trainer = QwenSFTTrainer(**trainer_kwargs)
 
     if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
         trainer.train(resume_from_checkpoint=True)
